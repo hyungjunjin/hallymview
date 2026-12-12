@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { HALLYM_CENTER } from '../data/hallymCampus';
-import { CampusPlace, CATEGORY_META, ParsedClassroom } from '../types/campus';
+import { HALLYM_CENTER } from '../data/campusVersions';
+import { CampusPlace, CATEGORY_META, MatchedRoom } from '../types/campus';
 
 declare global {
   interface Window {
@@ -19,19 +19,37 @@ interface NaverMapViewProps {
   naverClientId: string;
   places: CampusPlace[];
   selectedPlace: CampusPlace | null;
-  selectedClassroom: ParsedClassroom | null;
+  selectedRoom: MatchedRoom | null;
   routeOrigin: { name: string; lat: number; lng: number } | null;
   userLocation: { lat: number; lng: number } | null;
   mapStyle: MapStyleType;
+  is3DMode: boolean;
   focusTrigger: number;
   onSelectPlace: (place: CampusPlace) => void;
   onEngineChange: (engine: 'naver' | 'fallback', error?: string) => void;
 }
 
-function buildMarkerHtml(place: CampusPlace, isSelected: boolean, classroomLabel?: string): string {
+function buildMarkerHtml(
+  place: CampusPlace,
+  isSelected: boolean,
+  is3DMode: boolean,
+  classroomLabel?: string,
+): string {
   const meta = CATEGORY_META[place.category];
   const badgeText = place.buildingNo || meta.emoji;
   const label = classroomLabel ? `${place.name} · ${classroomLabel}` : place.name;
+
+  if (is3DMode) {
+    const colH = Math.min(68, Math.max(18, place.floorCount * 10));
+    return `
+      <div class="hv-pin-3d ${isSelected ? 'is-selected' : ''}">
+        <div class="hv-3d-pillar" style="height:${colH}px;background:linear-gradient(180deg, ${meta.color}, #0f172a)">
+          <div class="hv-3d-roof" style="background:${meta.color}">${badgeText}</div>
+        </div>
+        <div class="hv-pin-label ${isSelected ? 'is-selected' : ''}">${label}</div>
+      </div>
+    `;
+  }
 
   return `
     <div class="hv-pin-wrap ${isSelected ? 'is-selected' : ''}">
@@ -48,10 +66,11 @@ export const NaverMapView: React.FC<NaverMapViewProps> = ({
   naverClientId,
   places,
   selectedPlace,
-  selectedClassroom,
+  selectedRoom,
   routeOrigin,
   userLocation,
   mapStyle,
+  is3DMode,
   focusTrigger,
   onSelectPlace,
   onEngineChange,
@@ -213,14 +232,14 @@ export const NaverMapView: React.FC<NaverMapViewProps> = ({
 
       for (const place of places) {
         const isSelected = selectedPlace?.id === place.id;
-        const roomLabel = isSelected && selectedClassroom?.building.id === place.id ? selectedClassroom.displayCode : undefined;
+        const roomLabel = isSelected && selectedRoom?.building.id === place.id ? selectedRoom.num : undefined;
         const marker = new nmaps.Marker({
           position: new nmaps.LatLng(place.lat, place.lng),
           map: naverMapRef.current,
           zIndex: isSelected ? 200 : 50,
           icon: {
-            content: buildMarkerHtml(place, isSelected, roomLabel),
-            anchor: new nmaps.Point(18, 18),
+            content: buildMarkerHtml(place, isSelected, is3DMode, roomLabel),
+            anchor: new nmaps.Point(18, is3DMode ? 36 : 18),
           },
         });
         nmaps.Event.addListener(marker, 'click', () => onSelectPlace(place));
@@ -232,12 +251,12 @@ export const NaverMapView: React.FC<NaverMapViewProps> = ({
 
       for (const place of places) {
         const isSelected = selectedPlace?.id === place.id;
-        const roomLabel = isSelected && selectedClassroom?.building.id === place.id ? selectedClassroom.displayCode : undefined;
+        const roomLabel = isSelected && selectedRoom?.building.id === place.id ? selectedRoom.num : undefined;
         const icon = L.divIcon({
           className: 'hv-leaflet-icon',
-          html: buildMarkerHtml(place, isSelected, roomLabel),
-          iconSize: [36, 36],
-          iconAnchor: [18, 18],
+          html: buildMarkerHtml(place, isSelected, is3DMode, roomLabel),
+          iconSize: [36, is3DMode ? 60 : 36],
+          iconAnchor: [18, is3DMode ? 48 : 18],
         });
         const marker = L.marker([place.lat, place.lng], {
           icon,
@@ -248,7 +267,7 @@ export const NaverMapView: React.FC<NaverMapViewProps> = ({
         leafletMarkersRef.current.push(marker);
       }
     }
-  }, [engine, places, selectedPlace, selectedClassroom, onSelectPlace]);
+  }, [engine, places, selectedPlace, selectedRoom, is3DMode, onSelectPlace]);
 
   // 5. Render walking route polyline (origin -> selectedPlace)
   useEffect(() => {
@@ -345,5 +364,9 @@ export const NaverMapView: React.FC<NaverMapViewProps> = ({
     }
   }, [engine, selectedPlace, routeOrigin, focusTrigger]);
 
-  return <div ref={containerRef} className="hv-map-canvas" />;
+  return (
+    <div className={`hv-map-stage ${is3DMode ? 'is-3d-stage' : ''}`}>
+      <div ref={containerRef} className="hv-map-canvas" />
+    </div>
+  );
 };

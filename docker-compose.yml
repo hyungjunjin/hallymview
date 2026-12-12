@@ -1,10 +1,21 @@
 services:
-  web:
+  app:
     build:
       context: .
       args:
         VITE_NAVER_MAP_CLIENT_ID: ${VITE_NAVER_MAP_CLIENT_ID:-}
-    container_name: hallymview-web
+    container_name: hallymview-app
     restart: unless-stopped
+    environment:
+      PORT: 8081
+      DATA_DIR: /app/data
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-qweas1717}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-qwe1717}
+      ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
+    volumes:
+      - hallymview_data:/app/data
     ports:
-      - "127.0.0.1:8081:80"
+      - "127.0.0.1:8081:8081"
+
+volumes:
+  hallymview_data:

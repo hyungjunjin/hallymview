@@ -7,40 +7,87 @@ export type PlaceCategory =
   | 'sports'
   | 'landmark';
 
-export interface FloorInfo {
-  floor: string;
-  summary: string;
+export type MapVersionId = 'v1' | 'v2' | 'v3';
+
+export interface MapVersionMeta {
+  id: MapVersionId;
+  badge: string;
+  label: string;
+  updatedAt: string;
+  description: string;
+  is3D?: boolean;
+}
+
+export interface RoomItem {
+  num: string;
+  name: string;
+  isPatched?: boolean;
+}
+
+export interface FloorGroup {
+  floorKey: string; // b2, b1, 1f, 2f, ...
+  label: string; // B2, B1, 1층, 2층, ...
+  rooms: RoomItem[];
 }
 
 export interface CampusPlace {
   id: string;
-  buildingNo?: string; // e.g., "1", "2", "10", "17"
-  roomPrefix?: string; // numeric classroom prefix e.g., "1", "8", "10", "13"
+  buildingId?: number;
+  buildingNo?: string;
+  roomPrefix?: string;
   name: string;
-  subName?: string; // e.g., "성호관", "연암관", "다산관"
+  subName?: string;
   aliases: string[];
   category: PlaceCategory;
   lat: number;
   lng: number;
+  floorCount: number;
   elevationNote?: '평지' | '완만한 오르막' | '가파른 오르막';
   description: string;
-  departments?: string[];
   facilities?: string[];
-  floors?: FloorInfo[];
+  floorGroups: FloorGroup[];
 }
 
-export interface ParsedClassroom {
-  rawQuery: string;
+export interface MatchedRoom {
   building: CampusPlace;
-  floor: string;
-  roomNo: string;
-  displayCode: string;
+  floorKey: string;
+  floorLabel: string;
+  num: string;
+  name: string;
+  exact: boolean;
 }
 
 export interface SearchResultItem {
   place: CampusPlace;
-  classroom?: ParsedClassroom;
+  room?: MatchedRoom;
   matchReason: string;
+}
+
+export interface RoomPatchRecord {
+  id: string;
+  buildingId: number;
+  floorKey: string;
+  num: string;
+  name: string;
+  createdAt: string;
+}
+
+export type InquiryStatus = 'open' | 'in_progress' | 'resolved' | 'dismissed';
+
+export interface InquiryRecord {
+  id: string;
+  buildingId?: number | string;
+  buildingName: string;
+  classroomNum?: string;
+  mapVersion: string;
+  category: string;
+  message: string;
+  contact?: string;
+  reporterIp?: string;
+  status: InquiryStatus;
+  adminNote?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export const CATEGORY_META: Record<

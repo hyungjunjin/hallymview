@@ -1,5 +1,4 @@
-import { HALLYM_PLACES } from '../data/hallymCampus';
-import { CampusPlace, ParsedClassroom, PlaceCategory, SearchResultItem } from '../types/campus';
+import { CampusPlace, MatchedRoom, PlaceCategory, SearchResultItem } from '../types/campus';
 
 const CHOSUNG = [
   'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ',
@@ -21,112 +20,137 @@ export function extractChosung(text: string): string {
 }
 
 /**
- * 한림대학교 강의실 번호 파서
- * - 4자리 숫자: [건물번호 1자리][층수 1자리][호실 2자리]  예) 1210 -> 1관(공학관) 2층 10호, 8433 -> 8관(생명과학관) 4층 33호
- * - 5자리 숫자: [건물번호 2자리][층수 1자리][호실 2자리]  예) 10305 -> 10관(사회·경영1관) 3층 05호, 13201 -> 13관(사회·경영2관) 2층 01호
- * - 지하 강의실: 예) 1B101, 10B203
- * - 건물명 + 호실: 예) "공학관 210", "생명관 433", "사회경영1관 305"
+ * Fallback numeric classroom parser when a room number isn't explicitly listed in the 1,350-room directory
  */
-export function parseClassroomQuery(rawQuery: string): ParsedClassroom | null {
+export function parseFallbackClassroom(rawQuery: string, places: CampusPlace[]): MatchedRoom | null {
   const trimmed = rawQuery.trim().replace(/호$/g, '').trim();
   if (!trimmed) return null;
 
   const byPrefix = new Map<string, CampusPlace>();
-  for (const p of HALLYM_PLACES) {
+  for (const p of places) {
     if (p.roomPrefix) byPrefix.set(p.roomPrefix, p);
   }
 
-  // Case 1: Pure numeric / basement code like 1210, 8433, 10305, 13201, 1B102, 10B101
-  const codeMatch = trimmed.match(/^(\d{1,2})(B)?(\d)(\d{2})$/i);
+  const codeMatch = trimmed.match(/^(A)?(\d{1,2})(B)?(\d)(\d{2})$/i);
   if (codeMatch) {
-    const [, prefix, basementFlag, floorDigit, roomDigits] = codeMatch;
+    const [, aPrefix, prefix, bFlag, floorDigit, roomDigits] = codeMatch;
     const building = byPrefix.get(prefix);
     if (building) {
-      const floor = basementFlag ? `지하 ${floorDigit}층` : `${floorDigit}층`;
+      const floorKey = bFlag ? `b${floorDigit}` : `${floorDigit}f`;
+      const floorLabel = bFlag ? `B${floorDigit}` : `${floorDigit}층`;
+      const num = `${aPrefix ? 'A' : ''}${prefix}${bFlag ? 'B' : ''}${floorDigit}${roomDigits}`;
       return {
-        rawQuery,
         building,
-        floor,
-        roomNo: `${roomDigits}호`,
-        displayCode: `${prefix}${basementFlag ? 'B' : ''}${floorDigit}${roomDigits}호`,
+        floorKey,
+        floorLabel,
+        num,
+        name: `${building.name} ${floorLabel} 강의실`,
+        exact: false,
       };
     }
   }
-
-  // Case 2: Building name + room number like "공학관 210", "1관 305", "생명관 B102"
-  const namedMatch = trimmed.match(/^([가-힣a-zA-Z0-9·-]+)\s+(B)?(\d)(\d{2})$/i);
-  if (namedMatch) {
-    const [, bQuery, basementFlag, floorDigit, roomDigits] = namedMatch;
-    const qLower = bQuery.toLowerCase();
-    const building = HALLYM_PLACES.find(
-      (p) =>
-        p.name.toLowerCase().includes(qLower) ||
-        p.subName?.toLowerCase().includes(qLower) ||
-        p.buildingNo === qLower ||
-        p.aliases.some((a) => a.toLowerCase() === qLower || a.toLowerCase().includes(qLower)),
-    );
-    if (building) {
-      const floor = basementFlag ? `지하 ${floorDigit}층` : `${floorDigit}층`;
-      const fullCode = building.roomPrefix
-        ? `${building.roomPrefix}${basementFlag ? 'B' : ''}${floorDigit}${roomDigits}호`
-        : `${basementFlag ? 'B' : ''}${floorDigit}${roomDigits}호`;
-      return {
-        rawQuery,
-        building,
-        floor,
-        roomNo: `${roomDigits}호`,
-        displayCode: fullCode,
-      };
-    }
-  }
-
   return null;
 }
 
-export function searchCampus(query: string, category: PlaceCategory | 'all' = 'all'): SearchResultItem[] {
+export function searchCampus(
+  places: CampusPlace[],
+  query: string,
+  category: PlaceCategory | 'all' = 'all',
+): SearchResultItem[] {
   const q = query.trim();
-  const basePlaces = category === 'all' ? HALLYM_PLACES : HALLYM_PLACES.filter((p) => p.category === category);
+  const basePlaces = category === 'all' ? places : places.filter((p) => p.category === category);
 
   if (!q) {
-    return basePlaces.map((place) => ({ place, matchReason: place.subName || place.category }));
+    return basePlaces.map((place) => ({
+      place,
+      matchReason: place.subName || `${place.floorGroups.reduce((a, g) => a + g.rooms.length, 0) || ''} ${place.description.slice(0, 26)}`,
+    }));
   }
 
-  const results: SearchResultItem[] = [];
-  const addedIds = new Set<string>();
-
-  // 1. Check exact classroom code first (even across categories!)
-  const parsedRoom = parseClassroomQuery(q);
-  if (parsedRoom) {
-    results.push({
-      place: parsedRoom.building,
-      classroom: parsedRoom,
-      matchReason: `강의실 ${parsedRoom.displayCode} · ${parsedRoom.floor}`,
-    });
-    addedIds.add(parsedRoom.building.id);
-  }
-
-  const qLower = q.toLowerCase();
+  const qClean = q.replace(/호$/g, '').trim();
+  const qLower = qClean.toLowerCase();
   const qNoSpace = qLower.replace(/\s+/g, '');
   const isPureChosung = /^[ㄱ-ㅎ]+$/.test(qNoSpace);
 
-  for (const place of basePlaces) {
-    if (addedIds.has(place.id)) continue;
+  const exactRoomMatches: SearchResultItem[] = [];
+  const partialRoomMatches: SearchResultItem[] = [];
+  const buildingMatches: SearchResultItem[] = [];
+  const seenBuildingIds = new Set<string>();
 
+  // 1. Search real 1,350-room directory first (across all buildings so classroom search always hits!)
+  for (const place of places) {
+    for (const fg of place.floorGroups) {
+      for (const rm of fg.rooms) {
+        const numLow = rm.num.toLowerCase();
+        const nameLow = rm.name.toLowerCase();
+        const combined = `${place.name} ${rm.num} ${rm.name}`.toLowerCase();
+
+        if (numLow && numLow === qLower) {
+          exactRoomMatches.push({
+            place,
+            room: {
+              building: place,
+              floorKey: fg.floorKey,
+              floorLabel: fg.label,
+              num: rm.num,
+              name: rm.name || `${fg.label} 강의실`,
+              exact: true,
+            },
+            matchReason: `${place.name} · ${fg.label} ${rm.num}${rm.name ? ` (${rm.name})` : ''}`,
+          });
+        } else if (
+          (numLow && numLow.includes(qNoSpace) && qNoSpace.length >= 2) ||
+          (nameLow && (nameLow.includes(qLower) || nameLow.replace(/\s+/g, '').includes(qNoSpace))) ||
+          (combined.replace(/\s+/g, '').includes(qNoSpace) && qNoSpace.length >= 3)
+        ) {
+          if (partialRoomMatches.length < 30) {
+            partialRoomMatches.push({
+              place,
+              room: {
+                building: place,
+                floorKey: fg.floorKey,
+                floorLabel: fg.label,
+                num: rm.num || fg.label,
+                name: rm.name || `${fg.label} 호실`,
+                exact: false,
+              },
+              matchReason: `${place.name} · ${fg.label} ${rm.num} ${rm.name}`.trim(),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Fallback numeric classroom parser if exact room not found
+  if (exactRoomMatches.length === 0) {
+    const parsed = parseFallbackClassroom(q, places);
+    if (parsed) {
+      exactRoomMatches.push({
+        place: parsed.building,
+        room: parsed,
+        matchReason: `강의실 코드 해석 · ${parsed.building.name} ${parsed.floorLabel} ${parsed.num}호`,
+      });
+    }
+  }
+
+  // 3. Search buildings & facilities by name, buildingNo, alias, chosung
+  for (const place of basePlaces) {
+    if (seenBuildingIds.has(place.id)) continue;
     const targets = [
       place.name,
       place.subName || '',
       place.buildingNo ? `${place.buildingNo}관` : '',
       place.buildingNo ? `${place.buildingNo}번` : '',
       ...place.aliases,
-      ...(place.departments || []),
       ...(place.facilities || []),
     ];
 
     let matched: string | null = null;
     for (const t of targets) {
       if (!t) continue;
-      const tLower = t.toLowerCase();
-      if (tLower.includes(qLower) || tLower.replace(/\s+/g, '').includes(qNoSpace)) {
+      const tLow = t.toLowerCase();
+      if (tLow.includes(qLower) || tLow.replace(/\s+/g, '').includes(qNoSpace)) {
         matched = t;
         break;
       }
@@ -137,12 +161,12 @@ export function searchCampus(query: string, category: PlaceCategory | 'all' = 'a
     }
 
     if (matched) {
-      results.push({ place, matchReason: matched });
-      addedIds.add(place.id);
+      buildingMatches.push({ place, matchReason: matched });
+      seenBuildingIds.add(place.id);
     }
   }
 
-  return results;
+  return [...exactRoomMatches, ...buildingMatches, ...partialRoomMatches].slice(0, 25);
 }
 
 export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -162,7 +186,6 @@ export function calcWalkInfo(
   elevationNote?: CampusPlace['elevationNote'],
 ): { straightMeters: number; walkMeters: number; minutes: number } {
   const straightMeters = haversineMeters(from.lat, from.lng, to.lat, to.lng);
-  // Campus walkways add ~28% detour over straight line; steep Hallym hills slow pace slightly
   const walkMeters = Math.max(20, Math.round(straightMeters * 1.28));
   const metersPerMin = elevationNote === '가파른 오르막' ? 58 : elevationNote === '완만한 오르막' ? 66 : 75;
   const minutes = Math.max(1, Math.round(walkMeters / metersPerMin));
