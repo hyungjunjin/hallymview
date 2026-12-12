@@ -618,13 +618,21 @@ app.delete('/api/admin/streetview/:id', requireAdmin, (req: Request, res: Respon
 // Serve built frontend static SPA (works both behind Nginx /map/ strip and direct /map/ access)
 const publicDir = path.resolve(__dirname, '../public');
 if (fs.existsSync(publicDir)) {
-  app.use('/map', express.static(publicDir));
-  app.use(express.static(publicDir));
+  const staticOpts = {
+    setHeaders: (res: Response, filePath: string) => {
+      if (filePath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+    },
+  };
+  app.use('/map', express.static(publicDir, staticOpts));
+  app.use(express.static(publicDir, staticOpts));
   app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api/') || req.path.startsWith('/map/api/')) {
       next();
       return;
     }
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(publicDir, 'index.html'));
   });
 }

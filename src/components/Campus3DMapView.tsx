@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { RotateCcw, RotateCw, Compass } from 'lucide-react';
+import { Compass, RotateCcw, RotateCw } from 'lucide-react';
 import { HALLYM_CENTER } from '../data/campusVersions';
 import rawFootprints from '../data/raw/hallym-footprints.json';
 import { formatFloorLabel, getLocalizedPlaceName, LangCode, UI_TEXT } from '../i18n/translations';
@@ -22,6 +22,17 @@ interface FootprintsData {
 }
 
 const FOOTPRINTS = rawFootprints as FootprintsData;
+
+// High-contrast architectural floor palettes (odd vs even floor) per category
+const FLOOR_PALETTE: Record<string, [string, string]> = {
+  academic: ['#2563eb', '#60a5fa'],
+  library: ['#7c3aed', '#a78bfa'],
+  food: ['#ea580c', '#fb923c'],
+  convenience: ['#0284c7', '#38bdf8'],
+  dorm: ['#059669', '#34d399'],
+  sports: ['#db2777', '#f472b6'],
+  landmark: ['#475569', '#94a3b8'],
+};
 
 interface Campus3DMapViewProps {
   places: CampusPlace[];
@@ -50,15 +61,6 @@ function expandRing(ring: number[][], scale: number): number[][] {
   return out;
 }
 
-function tintHex(hex: string, factor: number): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return hex;
-  const r = Math.min(255, Math.max(0, Math.round(parseInt(clean.slice(0, 2), 16) * factor)));
-  const g = Math.min(255, Math.max(0, Math.round(parseInt(clean.slice(2, 4), 16) * factor)));
-  const b = Math.min(255, Math.max(0, Math.round(parseInt(clean.slice(4, 6), 16) * factor)));
-  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
-}
-
 export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
   places,
   selectedPlace,
@@ -78,6 +80,7 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [mapReady, setMapReady] = useState(false);
+  const [webglError, setWebglError] = useState<string | null>(null);
 
   const labelMarkersRef = useRef<maplibregl.Marker[]>([]);
   const streetMarkersRef = useRef<maplibregl.Marker[]>([]);
@@ -106,7 +109,7 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
         type: 'Feature' as const,
         id: `ctx-${idx}`,
         properties: {
-          height: Math.max(5, Math.min(28, (cb.levels || 2) * 3.5)),
+          height: Math.max(5, Math.min(26, (cb.levels || 2) * 3.4)),
         },
         geometry: {
           type: 'Polygon' as const,
@@ -116,25 +119,30 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
     };
   }, []);
 
-  // Real-footprint per-floor 3D Hallym Campus GeoJSON
-  const floorsGeoJson = useMemo(() => {
-    const features: any[] = [];
-    const FLOOR_STEP = 4.2; // meters per floor
-    const FLOOR_THICK = 3.75; // leaves 0.45m architectural gap between floors
+  // Build BOTH:
+  // 1) floorsGeoJson: each floor of each real building footprint stacked vertically
+  // 2) slabsGeoJson: crisp bright architectural floor-divider ledges between every floor so stacking is 100% visible!
+  const { floorsGeoJson, slabsGeoJson } = useMemo(() => {
+    const floorFeatures: any[] = [];
+    const slabFeatures: any[] = [];
+
+    const FLOOR_STEP = 5.6; // meters per floor (clearly readable & clickable at campus zoom)
+    const FLOOR_WALL = 4.65; // colored floor facade height
+    const SLAB_THICK = 0.95; // crisp white concrete floor-slab divider between floors
 
     for (const place of places) {
       if (!place.buildingId) continue;
       const fp = FOOTPRINTS.byBuildingId[String(place.buildingId)];
       if (!fp || !fp.ring) continue;
 
-      const meta = CATEGORY_META[place.category];
+      const palette = FLOOR_PALETTE[place.category] || FLOOR_PALETTE.academic;
       const localizedName = getLocalizedPlaceName(place, lang);
       const isSelectedBuilding = selectedPlace?.id === place.id;
       const matchedFloorKey =
         selectedRoom && selectedRoom.building.id === place.id ? selectedRoom.floorKey : '';
 
       if (fp.outdoor) {
-        features.push({
+        floorFeatures.push({
           type: 'Feature',
           id: `${place.id}-ground`,
           properties: {
@@ -146,17 +154,14 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
             roomCount: 0,
             sampleRoom: '',
             base: 0,
-            height: 1.2,
+            height: 1.4,
             color: isSelectedBuilding ? '#10b981' : '#34d399',
-            isMatched: false,
-            isActive: isSelectedBuilding,
           },
           geometry: { type: 'Polygon', coordinates: [fp.ring] },
         });
         continue;
       }
 
-      // Build ordered floors bottom-to-top
       const groups =
         place.floorGroups.length > 0
           ? place.floorGroups
@@ -166,42 +171,34 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
               rooms: [],
             }));
 
+      const slabRing = expandRing(fp.ring, 1.03);
+
       groups.forEach((fg, idx) => {
         const isBasement = fg.floorKey.startsWith('b');
         const isMatched = Boolean(matchedFloorKey && fg.floorKey === matchedFloorKey);
         const isActive = Boolean(isSelectedBuilding && activeFloorKey && fg.floorKey === activeFloorKey);
 
         const base = Number((idx * FLOOR_STEP).toFixed(2));
-        const height = Number((base + FLOOR_THICK).toFixed(2));
+        const wallTop = Number((base + FLOOR_WALL).toFixed(2));
+        const slabTop = Number((base + FLOOR_WALL + SLAB_THICK).toFixed(2));
 
-        // Alternating floor shades so every floor tier is clearly visible on the building!
-        let color = isBasement
-          ? '#64748b'
-          : idx % 2 === 0
-            ? tintHex(meta.color, 1.08)
-            : tintHex(meta.color, 0.86);
+        let color = isBasement ? '#475569' : idx % 2 === 0 ? palette[0] : palette[1];
+        if (isActive) color = '#4f46e5';
+        if (isMatched) color = '#f59e0b';
 
-        if (isSelectedBuilding && !isActive && !isMatched) {
-          color = idx % 2 === 0 ? tintHex(meta.color, 1.15) : tintHex(meta.color, 0.94);
-        }
-        if (isActive) {
-          color = '#2563eb';
-        }
-        if (isMatched) {
-          color = '#f59e0b';
-        }
-
-        // Physically pop out the searched / active floor slightly wider than the building!
+        // Physically pop out searched / selected floor wider than the rest of the building!
         const ring = isMatched
-          ? expandRing(fp.ring, 1.12)
+          ? expandRing(fp.ring, 1.15)
           : isActive
-            ? expandRing(fp.ring, 1.07)
+            ? expandRing(fp.ring, 1.09)
             : fp.ring;
 
         const firstRoom = fg.rooms[0];
-        const sampleRoom = firstRoom ? `${firstRoom.num ? firstRoom.num + ' ' : ''}${firstRoom.name}`.trim() : '';
+        const sampleRoom = firstRoom
+          ? `${firstRoom.num ? firstRoom.num + ' ' : ''}${firstRoom.name}`.trim()
+          : '';
 
-        features.push({
+        floorFeatures.push({
           type: 'Feature',
           id: `${place.id}__${fg.floorKey}`,
           properties: {
@@ -213,150 +210,182 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
             roomCount: fg.rooms.length,
             sampleRoom,
             base,
-            height,
+            height: wallTop,
             color,
-            isMatched,
-            isActive,
           },
           geometry: { type: 'Polygon', coordinates: [ring] },
+        });
+
+        // White concrete architectural floor slab separating each floor (and roof cap)
+        slabFeatures.push({
+          type: 'Feature',
+          id: `slab__${place.id}__${fg.floorKey}`,
+          properties: {
+            base: wallTop,
+            height: slabTop,
+            color: isMatched ? '#fef08a' : isActive ? '#c7d2fe' : '#f1f5f9',
+          },
+          geometry: {
+            type: 'Polygon',
+            coordinates: [isMatched ? expandRing(fp.ring, 1.17) : isActive ? expandRing(fp.ring, 1.11) : slabRing],
+          },
         });
       });
     }
 
-    return { type: 'FeatureCollection' as const, features };
+    return {
+      floorsGeoJson: { type: 'FeatureCollection' as const, features: floorFeatures },
+      slabsGeoJson: { type: 'FeatureCollection' as const, features: slabFeatures },
+    };
   }, [places, selectedPlace, selectedRoom, activeFloorKey, lang]);
 
-  // 1. Initialize MapLibre GL 3D WebGL Map
+  // 1. Initialize MapLibre GL 3D WebGL Map with ALL 3D sources & layers baked directly into initial style!
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const map = new maplibregl.Map({
-      container: el,
-      center: [HALLYM_CENTER.lng, HALLYM_CENTER.lat],
-      zoom: 17.15,
-      pitch: 58,
-      bearing: -22,
-      minZoom: 12,
-      maxZoom: 20,
-      style: {
-        version: 8,
-        sources: {
-          osm: {
-            type: 'raster',
-            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
-            tileSize: 256,
-            attribution: '&copy; OpenStreetMap contributors',
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container: el,
+        center: [HALLYM_CENTER.lng, HALLYM_CENTER.lat],
+        zoom: 17.25,
+        pitch: 60,
+        bearing: -24,
+        minZoom: 12,
+        maxZoom: 20,
+        style: {
+          version: 8,
+          light: {
+            anchor: 'viewport',
+            color: '#ffffff',
+            intensity: 0.45,
+            position: [1.5, 210, 35],
           },
-          sat: {
-            type: 'raster',
-            tiles: [
-              'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-            ],
-            tileSize: 256,
-            attribution: 'Esri World Imagery',
+          sources: {
+            osm: {
+              type: 'raster',
+              tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+              tileSize: 256,
+              attribution: '&copy; OpenStreetMap contributors',
+            },
+            sat: {
+              type: 'raster',
+              tiles: [
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+              ],
+              tileSize: 256,
+              attribution: 'Esri World Imagery',
+            },
+            'context-buildings': {
+              type: 'geojson',
+              data: contextGeoJson,
+            },
+            'walk-route': {
+              type: 'geojson',
+              data: { type: 'FeatureCollection', features: [] },
+            },
+            'sv-links': {
+              type: 'geojson',
+              data: { type: 'FeatureCollection', features: [] },
+            },
+            'hallym-slabs': {
+              type: 'geojson',
+              data: slabsGeoJson,
+            },
+            'hallym-floors': {
+              type: 'geojson',
+              data: floorsGeoJson,
+              promoteId: 'featureId',
+            },
           },
+          layers: [
+            { id: 'bg', type: 'background', paint: { 'background-color': '#e2e8f0' } },
+            { id: 'osm-layer', type: 'raster', source: 'osm', paint: { 'raster-opacity': 0.9 } },
+            {
+              id: 'sat-layer',
+              type: 'raster',
+              source: 'sat',
+              layout: { visibility: 'none' },
+              paint: { 'raster-opacity': 0.96 },
+            },
+            {
+              id: 'context-buildings-3d',
+              type: 'fill-extrusion',
+              source: 'context-buildings',
+              paint: {
+                'fill-extrusion-color': '#cbd5e1',
+                'fill-extrusion-height': ['get', 'height'],
+                'fill-extrusion-base': 0,
+                'fill-extrusion-opacity': 0.6,
+              },
+            },
+            {
+              id: 'walk-route-line',
+              type: 'line',
+              source: 'walk-route',
+              paint: {
+                'line-color': '#03c75a',
+                'line-width': 5,
+                'line-dasharray': [2, 1.5],
+              },
+            },
+            {
+              id: 'sv-links-line',
+              type: 'line',
+              source: 'sv-links',
+              paint: {
+                'line-color': '#0284c7',
+                'line-width': 3.5,
+                'line-dasharray': [1.8, 1.5],
+                'line-opacity': 0.78,
+              },
+            },
+            // Crisp white architectural floor-divider ledges between every floor (opaque hardware Z-buffer!)
+            {
+              id: 'hallym-floor-slabs-3d',
+              type: 'fill-extrusion',
+              source: 'hallym-slabs',
+              paint: {
+                'fill-extrusion-base': ['get', 'base'],
+                'fill-extrusion-height': ['get', 'height'],
+                'fill-extrusion-color': ['get', 'color'],
+                'fill-extrusion-opacity': 1,
+                'fill-extrusion-vertical-gradient': false,
+              },
+            },
+            // Per-floor interactive 3D building facades (opaque hardware Z-buffer — zero stencil clipping!)
+            {
+              id: 'hallym-floors-3d',
+              type: 'fill-extrusion',
+              source: 'hallym-floors',
+              paint: {
+                'fill-extrusion-base': ['get', 'base'],
+                'fill-extrusion-height': ['get', 'height'],
+                'fill-extrusion-color': [
+                  'case',
+                  ['boolean', ['feature-state', 'hover'], false],
+                  '#06b6d4',
+                  ['get', 'color'],
+                ],
+                'fill-extrusion-opacity': 1,
+                'fill-extrusion-vertical-gradient': true,
+              },
+            },
+          ],
         },
-        layers: [
-          { id: 'bg', type: 'background', paint: { 'background-color': '#e2e8f0' } },
-          { id: 'osm-layer', type: 'raster', source: 'osm', paint: { 'raster-opacity': 0.92 } },
-          {
-            id: 'sat-layer',
-            type: 'raster',
-            source: 'sat',
-            layout: { visibility: 'none' },
-            paint: { 'raster-opacity': 0.96 },
-          },
-        ],
-      },
+      });
+    } catch (err) {
+      setWebglError(err instanceof Error ? err.message : 'WebGL 3D 초기화에 실패했습니다.');
+      return;
+    }
+
+    map.on('error', (ev) => {
+      console.warn('[HallymView 3D]', ev?.error || ev);
     });
 
-    map.on('load', () => {
-      // Context surrounding buildings
-      map.addSource('context-buildings', {
-        type: 'geojson',
-        data: contextGeoJson,
-      });
-      map.addLayer({
-        id: 'context-buildings-3d',
-        type: 'fill-extrusion',
-        source: 'context-buildings',
-        paint: {
-          'fill-extrusion-color': '#cbd5e1',
-          'fill-extrusion-height': ['get', 'height'],
-          'fill-extrusion-base': 0,
-          'fill-extrusion-opacity': 0.55,
-        },
-      });
-
-      // Walking route line
-      map.addSource('walk-route', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-      map.addLayer({
-        id: 'walk-route-line',
-        type: 'line',
-        source: 'walk-route',
-        paint: {
-          'line-color': '#03c75a',
-          'line-width': 5,
-          'line-dasharray': [2, 1.5],
-        },
-      });
-
-      // Street view links line
-      map.addSource('sv-links', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-      map.addLayer({
-        id: 'sv-links-line',
-        type: 'line',
-        source: 'sv-links',
-        paint: {
-          'line-color': '#0284c7',
-          'line-width': 3.5,
-          'line-dasharray': [1.8, 1.5],
-          'line-opacity': 0.78,
-        },
-      });
-
-      // Per-floor Hallym Campus 3D buildings!
-      map.addSource('hallym-floors', {
-        type: 'geojson',
-        data: floorsGeoJson,
-        promoteId: 'featureId',
-      });
-
-      map.addLayer({
-        id: 'hallym-floors-3d',
-        type: 'fill-extrusion',
-        source: 'hallym-floors',
-        paint: {
-          'fill-extrusion-base': ['get', 'base'],
-          'fill-extrusion-height': ['get', 'height'],
-          'fill-extrusion-color': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            '#38bdf8',
-            ['get', 'color'],
-          ],
-          'fill-extrusion-opacity': [
-            'case',
-            ['boolean', ['feature-state', 'hover'], false],
-            0.98,
-            ['get', 'isMatched'],
-            0.98,
-            ['get', 'isActive'],
-            0.96,
-            0.88,
-          ],
-          'fill-extrusion-vertical-gradient': true,
-        },
-      });
-
-      // Floor Hover Interaction directly on the 3D buildings!
+    const bindInteractions = () => {
+      // Hover ANY floor on ANY 3D building!
       map.on('mousemove', 'hallym-floors-3d', (e: maplibregl.MapLayerMouseEvent) => {
         const feat = e.features?.[0];
         if (!feat || !feat.properties) return;
@@ -388,7 +417,7 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
         setHoverTip(null);
       });
 
-      // Clicking any floor on a 3D building opens that building & selects that exact floor!
+      // Clicking any floor opens that building & switches straight to that floor!
       map.on('click', 'hallym-floors-3d', (e: maplibregl.MapLayerMouseEvent) => {
         const feat = e.features?.[0];
         if (!feat || !feat.properties) return;
@@ -401,7 +430,13 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
       });
 
       setMapReady(true);
-    });
+    };
+
+    if (map.isStyleLoaded()) {
+      bindInteractions();
+    } else {
+      map.once('style.load', bindInteractions);
+    }
 
     mapRef.current = map;
 
@@ -429,15 +464,17 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
     map.setLayoutProperty('sat-layer', 'visibility', isSat ? 'visible' : 'none');
   }, [mapReady, mapStyle]);
 
-  // 3. Sync per-floor 3D GeoJSON whenever selection/search/version/language changes
+  // 3. Sync per-floor 3D GeoJSON & floor divider slabs whenever selection/search/language changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    const src = map.getSource('hallym-floors') as maplibregl.GeoJSONSource | undefined;
-    if (src) src.setData(floorsGeoJson as any);
-  }, [mapReady, floorsGeoJson]);
+    const floorSrc = map.getSource('hallym-floors') as maplibregl.GeoJSONSource | undefined;
+    const slabSrc = map.getSource('hallym-slabs') as maplibregl.GeoJSONSource | undefined;
+    if (floorSrc) floorSrc.setData(floorsGeoJson as any);
+    if (slabSrc) slabSrc.setData(slabsGeoJson as any);
+  }, [mapReady, floorsGeoJson, slabsGeoJson]);
 
-  // 4. Render floating roof labels (and searched classroom golden callout!) + non-building POIs
+  // 4. Render floating roof labels (and searched classroom golden callout!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -522,7 +559,7 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
         [routeOrigin.lng, routeOrigin.lat],
       );
       bounds.extend([selectedPlace.lng, selectedPlace.lat]);
-      map.fitBounds(bounds, { padding: { top: 100, right: 70, bottom: 260, left: 70 }, pitch: 52 });
+      map.fitBounds(bounds, { padding: { top: 100, right: 70, bottom: 260, left: 70 }, pitch: 54 });
     } else {
       src.setData({ type: 'FeatureCollection', features: [] });
     }
@@ -548,7 +585,7 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !userLocation || userLocateTrigger === 0) return;
-    map.flyTo({ center: [userLocation.lng, userLocation.lat], zoom: 18, pitch: 55, duration: 750 });
+    map.flyTo({ center: [userLocation.lng, userLocation.lat], zoom: 18, pitch: 56, duration: 750 });
   }, [mapReady, userLocation, userLocateTrigger]);
 
   // 7. Smooth 3D flyTo when a building or classroom is selected
@@ -557,8 +594,8 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
     if (!map || !mapReady || !selectedPlace || routeOrigin) return;
     map.flyTo({
       center: [selectedPlace.lng, selectedPlace.lat],
-      zoom: 18.1,
-      pitch: 60,
+      zoom: 18.2,
+      pitch: 62,
       duration: 700,
     });
   }, [mapReady, selectedPlace, routeOrigin, focusTrigger]);
@@ -624,6 +661,12 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
     <div className="hv-map-stage">
       <div ref={containerRef} className="hv-map-canvas" />
 
+      {webglError && (
+        <div className="hv-route-banner" style={{ background: '#b91c1c' }}>
+          <span>3D 지도 오류: {webglError}</span>
+        </div>
+      )}
+
       {/* Live 3D Floor Hover Tooltip */}
       {hoverTip && (
         <div
@@ -650,21 +693,25 @@ export const Campus3DMapView: React.FC<Campus3DMapViewProps> = ({
         <button
           type="button"
           title="왼쪽 회전"
-          onClick={() => mapRef.current?.easeTo({ bearing: (mapRef.current.getBearing() || 0) - 45, duration: 350 })}
+          onClick={() =>
+            mapRef.current?.easeTo({ bearing: (mapRef.current.getBearing() || 0) - 45, duration: 350 })
+          }
         >
           <RotateCcw size={15} />
         </button>
         <button
           type="button"
           title="3D 기본 시점"
-          onClick={() => mapRef.current?.easeTo({ bearing: -22, pitch: 58, duration: 400 })}
+          onClick={() => mapRef.current?.easeTo({ bearing: -24, pitch: 60, duration: 400 })}
         >
           <Compass size={15} /> 3D
         </button>
         <button
           type="button"
           title="오른쪽 회전"
-          onClick={() => mapRef.current?.easeTo({ bearing: (mapRef.current.getBearing() || 0) + 45, duration: 350 })}
+          onClick={() =>
+            mapRef.current?.easeTo({ bearing: (mapRef.current.getBearing() || 0) + 45, duration: 350 })
+          }
         >
           <RotateCw size={15} />
         </button>
