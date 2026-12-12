@@ -26,7 +26,7 @@ import { checkAdminSession, fetchRoomPatches } from './api/inquiries';
 import { fetchStreetViewNodes } from './api/streetview';
 import { AdminPage } from './components/AdminPage';
 import { ApiKeyModal } from './components/ApiKeyModal';
-import { Building3DView } from './components/Building3DView';
+import { Campus3DMapView } from './components/Campus3DMapView';
 import { ClassroomGuideModal } from './components/ClassroomGuideModal';
 import { InquiryModal } from './components/InquiryModal';
 import { MapStyleType, NaverMapView } from './components/NaverMapView';
@@ -193,6 +193,7 @@ export const App: React.FC = () => {
 
   const [toast, setToast] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingFloorKeyRef = useRef<string | null>(null);
 
   const selectedPlace = useMemo(
     () => (selectedPlaceId ? places.find((p) => p.id === selectedPlaceId) || null : null),
@@ -255,12 +256,22 @@ export const App: React.FC = () => {
     }
   }, [places]);
 
-  // Keep activeFloorKey synced with selectedPlace / selectedRoom
+  // Keep activeFloorKey synced with selectedPlace / selectedRoom (respect explicit 3D floor clicks)
   useEffect(() => {
     if (!selectedPlace || selectedPlace.floorGroups.length === 0) {
       setActiveFloorKey('');
       setRoomFilter('');
+      pendingFloorKeyRef.current = null;
       return;
+    }
+    if (pendingFloorKeyRef.current) {
+      const requested = pendingFloorKeyRef.current;
+      pendingFloorKeyRef.current = null;
+      if (selectedPlace.floorGroups.some((g) => g.floorKey === requested)) {
+        setActiveFloorKey(requested);
+        setRoomFilter('');
+        return;
+      }
     }
     if (selectedRoom && selectedRoom.building.id === selectedPlace.id) {
       const hasFloor = selectedPlace.floorGroups.some((g) => g.floorKey === selectedRoom.floorKey);
@@ -466,31 +477,69 @@ export const App: React.FC = () => {
     );
   }
 
+  const handleSelectPlaceAndFloor = useCallback(
+    (place: CampusPlace, floorKey?: string) => {
+      if (floorKey) {
+        pendingFloorKeyRef.current = floorKey;
+        if (selectedPlaceId === place.id) {
+          setActiveFloorKey(floorKey);
+          setSelectedRoom(null);
+          pendingFloorKeyRef.current = null;
+          return;
+        }
+      }
+      setSelectedPlaceId(place.id);
+      setSelectedRoom(null);
+      setSearchFocused(false);
+      setFocusTrigger((n) => n + 1);
+    },
+    [selectedPlaceId],
+  );
+
   return (
     <div className="hv-app">
-      {/* Fullscreen Naver Map (with instant fallback & v3 3D mode) */}
-      <NaverMapView
-        naverClientId={naverClientId}
-        places={visiblePlaces}
-        selectedPlace={selectedPlace}
-        selectedRoom={selectedRoom}
-        activeFloorKey={activeFloorKey}
-        lang={lang}
-        routeOrigin={routeOrigin}
-        userLocation={userLocation}
-        userLocateTrigger={userLocateTrigger}
-        streetNodes={streetNodes}
-        showStreetPins={showStreetPins}
-        mapStyle={mapStyle}
-        is3DMode={mapVersion === 'v3'}
-        focusTrigger={focusTrigger}
-        onSelectPlace={(p) => handleSelectResult(p, null)}
-        onSelectStreetNode={(node) => setActiveStreetNodeId(node.id)}
-        onEngineChange={(eng, err) => {
-          setMapEngine(eng);
-          setMapAuthError(err);
-        }}
-      />
+      {/* v3: Real WebGL 3D Multi-Floor Footprint Map (MapLibre GL + OSM) | v1/v2: Naver / OSM 2D Map */}
+      {mapVersion === 'v3' ? (
+        <Campus3DMapView
+          places={visiblePlaces}
+          selectedPlace={selectedPlace}
+          selectedRoom={selectedRoom}
+          activeFloorKey={activeFloorKey}
+          lang={lang}
+          routeOrigin={routeOrigin}
+          userLocation={userLocation}
+          userLocateTrigger={userLocateTrigger}
+          streetNodes={streetNodes}
+          showStreetPins={showStreetPins}
+          mapStyle={mapStyle}
+          focusTrigger={focusTrigger}
+          onSelectPlaceAndFloor={handleSelectPlaceAndFloor}
+          onSelectStreetNode={(node) => setActiveStreetNodeId(node.id)}
+        />
+      ) : (
+        <NaverMapView
+          naverClientId={naverClientId}
+          places={visiblePlaces}
+          selectedPlace={selectedPlace}
+          selectedRoom={selectedRoom}
+          activeFloorKey={activeFloorKey}
+          lang={lang}
+          routeOrigin={routeOrigin}
+          userLocation={userLocation}
+          userLocateTrigger={userLocateTrigger}
+          streetNodes={streetNodes}
+          showStreetPins={showStreetPins}
+          mapStyle={mapStyle}
+          is3DMode={false}
+          focusTrigger={focusTrigger}
+          onSelectPlace={(p) => handleSelectResult(p, null)}
+          onSelectStreetNode={(node) => setActiveStreetNodeId(node.id)}
+          onEngineChange={(eng, err) => {
+            setMapEngine(eng);
+            setMapAuthError(err);
+          }}
+        />
+      )}
 
       {/* Top Floating Search, Map Version Selector & Category Header */}
       <header className="hv-top-overlay">
@@ -1002,17 +1051,6 @@ export const App: React.FC = () => {
                 </span>
               ))}
             </div>
-          )}
-
-          {/* Interactive 3D Multi-Floor Building View (click/hover floors + auto-pop on classroom search!) */}
-          {selectedPlace.floorGroups.length > 0 && (
-            <Building3DView
-              place={selectedPlace}
-              activeFloorKey={activeFloorGroup?.floorKey || ''}
-              selectedRoom={selectedRoom}
-              lang={lang}
-              onSelectFloor={(fk) => setActiveFloorKey(fk)}
-            />
           )}
 
           {/* Interactive Floor-by-Floor Classroom Directory (from uhdiro + v2 patches) */}
