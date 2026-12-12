@@ -1,0 +1,10 @@
+services:
+  web:
+    build:
+      context: .
+      args:
+        VITE_NAVER_MAP_CLIENT_ID: ${VITE_NAVER_MAP_CLIENT_ID:-}
+    container_name: hallymview-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:80"
