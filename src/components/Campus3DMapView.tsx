@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
+
+// Point MapLibre v6 explicitly to Vite's bundled worker asset (fixes /map/assets/maplibre-gl-worker.mjs 404)
+maplibregl.setWorkerUrl(maplibreWorkerUrl);
 import { Compass, RotateCcw, RotateCw } from 'lucide-react';
 import { HALLYM_CENTER } from '../data/campusVersions';
 import rawFootprints from '../data/raw/hallym-footprints.json';

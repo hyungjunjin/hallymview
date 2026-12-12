@@ -622,6 +622,8 @@ if (fs.existsSync(publicDir)) {
     setHeaders: (res: Response, filePath: string) => {
       if (filePath.endsWith('index.html')) {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      } else if (filePath.endsWith('.mjs')) {
+        res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
       }
     },
   };
