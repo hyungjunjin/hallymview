@@ -74,6 +74,34 @@ export interface RoomPatchRecord {
 
 export type InquiryStatus = 'open' | 'in_progress' | 'resolved' | 'dismissed';
 
+export type StreetPhotoMode = 'standard' | 'panorama360';
+export type StreetLinkDirection = 'forward' | 'backward' | 'left' | 'right' | 'up' | 'down';
+
+export interface StreetViewLink {
+  targetId: string;
+  direction: StreetLinkDirection;
+  label?: string;
+}
+
+export interface StreetViewNode {
+  id: string;
+  title: string;
+  description?: string;
+  buildingId?: number;
+  floorLabel?: string;
+  lat: number;
+  lng: number;
+  heading?: number;
+  mode: StreetPhotoMode;
+  imageUrl: string;
+  filename?: string;
+  originalName: string;
+  exifDetected: boolean;
+  takenAt?: string;
+  links: StreetViewLink[];
+  createdAt: string;
+}
+
 export interface InquiryRecord {
   id: string;
   buildingId?: number | string;

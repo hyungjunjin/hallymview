@@ -3,8 +3,11 @@ import {
   AlertCircle,
   Box,
   Building2,
+  Camera,
+  Check,
   Compass,
   ExternalLink,
+  Globe,
   HelpCircle,
   KeyRound,
   Layers,
@@ -20,12 +23,22 @@ import {
   X,
 } from 'lucide-react';
 import { checkAdminSession, fetchRoomPatches } from './api/inquiries';
-import { AdminInboxModal } from './components/AdminInboxModal';
+import { fetchStreetViewNodes } from './api/streetview';
+import { AdminPage } from './components/AdminPage';
 import { ApiKeyModal } from './components/ApiKeyModal';
+import { Building3DView } from './components/Building3DView';
 import { ClassroomGuideModal } from './components/ClassroomGuideModal';
 import { InquiryModal } from './components/InquiryModal';
 import { MapStyleType, NaverMapView } from './components/NaverMapView';
+import { StreetViewModal } from './components/StreetViewModal';
 import { buildPlacesForVersion, MAP_VERSIONS } from './data/campusVersions';
+import {
+  formatFloorLabel,
+  getLocalizedPlaceName,
+  LANG_OPTIONS,
+  LangCode,
+  UI_TEXT,
+} from './i18n/translations';
 import {
   CampusPlace,
   CATEGORY_META,
@@ -33,6 +46,7 @@ import {
   MatchedRoom,
   PlaceCategory,
   RoomPatchRecord,
+  StreetViewNode,
 } from './types/campus';
 import { buildNaverDirectionsUrl, calcWalkInfo, searchCampus } from './utils/campusSearch';
 
@@ -40,20 +54,48 @@ const STORAGE_FAV_KEY = 'hv_favorites';
 const STORAGE_RECENT_KEY = 'hv_recent_queries';
 const STORAGE_NCP_KEY = 'hv_naver_client_id';
 const STORAGE_VERSION_KEY = 'hv_map_version';
+const STORAGE_LANG_KEY = 'hv_lang';
 
 const MAIN_GATE_COORD = { name: '한림대 정문', lat: 37.88351, lng: 127.739195 };
 
-const CATEGORIES: Array<{ id: PlaceCategory | 'all'; label: string; emoji: string }> = [
-  { id: 'all', label: '전체', emoji: '🗺️' },
-  { id: 'academic', label: '강의동', emoji: '🏫' },
-  { id: 'food', label: '식당·카페', emoji: '☕' },
-  { id: 'convenience', label: '편의·행정', emoji: '🏪' },
-  { id: 'library', label: '도서관·문화', emoji: '📚' },
-  { id: 'dorm', label: '기숙사', emoji: '🏠' },
-  { id: 'sports', label: '체육·의료', emoji: '⚽' },
+const CATEGORY_IDS: Array<{ id: PlaceCategory | 'all'; emoji: string }> = [
+  { id: 'all', emoji: '🗺️' },
+  { id: 'academic', emoji: '🏫' },
+  { id: 'food', emoji: '☕' },
+  { id: 'convenience', emoji: '🏪' },
+  { id: 'library', emoji: '📚' },
+  { id: 'dorm', emoji: '🏠' },
+  { id: 'sports', emoji: '⚽' },
 ];
 
 export const App: React.FC = () => {
+  const [lang, setLang] = useState<LangCode>(() => {
+    const saved = localStorage.getItem(STORAGE_LANG_KEY);
+    if (saved === 'ko' || saved === 'en' || saved === 'ja') return saved;
+    return 'ko';
+  });
+  const [showLangMenu, setShowLangMenu] = useState(false);
+  const langMenuRef = useRef<HTMLDivElement>(null);
+  const t = UI_TEXT[lang];
+  const currentLangOption = LANG_OPTIONS.find((o) => o.code === lang) || LANG_OPTIONS[0];
+
+  useEffect(() => {
+    if (!showLangMenu) return;
+    const onOutside = (e: MouseEvent) => {
+      if (langMenuRef.current && !langMenuRef.current.contains(e.target as Node)) {
+        setShowLangMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowLangMenu(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showLangMenu]);
   const envClientId = (import.meta.env.VITE_NAVER_MAP_CLIENT_ID as string | undefined) || '';
   const [naverClientId, setNaverClientId] = useState<string>(
     () => localStorage.getItem(STORAGE_NCP_KEY) || envClientId,
@@ -93,7 +135,17 @@ export const App: React.FC = () => {
     null,
   );
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [userLocateTrigger, setUserLocateTrigger] = useState(0);
   const [locating, setLocating] = useState(false);
+
+  // Dedicated /map/admin route detection
+  const checkIsAdminPath = () => window.location.pathname.replace(/\/+$/, '').endsWith('/admin');
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(checkIsAdminPath);
+
+  // Street View state
+  const [streetNodes, setStreetNodes] = useState<StreetViewNode[]>([]);
+  const [showStreetPins, setShowStreetPins] = useState(true);
+  const [activeStreetNodeId, setActiveStreetNodeId] = useState<string | null>(null);
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
@@ -118,10 +170,26 @@ export const App: React.FC = () => {
     place: CampusPlace | null;
     roomNum?: string;
   }>({ open: false, place: null });
-  const [showAdminModal, setShowAdminModal] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [adminName, setAdminName] = useState<string | null>(null);
   const [openInquiryCount, setOpenInquiryCount] = useState(0);
+
+  const openAdminPage = useCallback(() => {
+    const adminUrl = `${import.meta.env.BASE_URL}admin`;
+    window.history.pushState({}, '', adminUrl);
+    setIsAdminRoute(true);
+  }, []);
+
+  const closeAdminPage = useCallback(() => {
+    window.history.pushState({}, '', import.meta.env.BASE_URL);
+    setIsAdminRoute(false);
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setIsAdminRoute(checkIsAdminPath());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   const [toast, setToast] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -141,9 +209,15 @@ export const App: React.FC = () => {
     setRoomPatches(list);
   }, []);
 
-  // Load live v2 room patches + check admin session on mount
+  const refreshStreetNodes = useCallback(async () => {
+    const list = await fetchStreetViewNodes();
+    setStreetNodes(list);
+  }, []);
+
+  // Load live v2 room patches + street-view points + check admin session on mount
   useEffect(() => {
     refreshPatches();
+    refreshStreetNodes();
     checkAdminSession().then((res) => {
       if (res.authenticated) {
         setIsAdmin(true);
@@ -151,7 +225,7 @@ export const App: React.FC = () => {
         setOpenInquiryCount(res.openCount || 0);
       }
     });
-  }, [refreshPatches]);
+  }, [refreshPatches, refreshStreetNodes]);
 
   // Sync URL query (?place=b-1&room=1210&v=v2) on initial load
   const initialSyncedRef = useRef(false);
@@ -255,9 +329,16 @@ export const App: React.FC = () => {
   const handleSwitchVersion = (nextVersion: MapVersionId) => {
     setMapVersion(nextVersion);
     localStorage.setItem(STORAGE_VERSION_KEY, nextVersion);
-    const meta = MAP_VERSIONS.find((v) => v.id === nextVersion);
-    if (meta) {
-      showToast(`${meta.label} 지도로 전환했습니다.`);
+    showToast(t.toasts.switchedVersion(t.versions[nextVersion].label));
+  };
+
+  const handleSelectLang = (nextLang: LangCode) => {
+    setLang(nextLang);
+    localStorage.setItem(STORAGE_LANG_KEY, nextLang);
+    setShowLangMenu(false);
+    const opt = LANG_OPTIONS.find((o) => o.code === nextLang);
+    if (opt) {
+      showToast(UI_TEXT[nextLang].toasts.switchedLang(opt.label));
     }
   };
 
@@ -271,22 +352,26 @@ export const App: React.FC = () => {
 
   const handleLocateMe = () => {
     if (!navigator.geolocation) {
-      showToast('이 브라우저에서는 위치 정보를 지원하지 않습니다.');
+      showToast(t.toasts.geoUnsupported);
       return;
+    }
+    if (userLocation) {
+      setUserLocateTrigger((n) => n + 1);
     }
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         setUserLocation(loc);
+        setUserLocateTrigger((n) => n + 1);
         setLocating(false);
-        showToast('현재 위치를 지도에 표시했습니다.');
+        showToast(t.toasts.locatedMe);
       },
       () => {
         setLocating(false);
-        showToast('위치 권한을 허용하면 내 위치에서 길찾기가 가능합니다.');
+        showToast(t.toasts.geoDenied);
       },
-      { enableHighAccuracy: true, timeout: 8000 },
+      { enableHighAccuracy: true, timeout: 10000 },
     );
   };
 
@@ -302,7 +387,7 @@ export const App: React.FC = () => {
     }
     try {
       await navigator.clipboard.writeText(url.toString());
-      showToast('위치 공유 링크가 복사되었습니다!');
+      showToast(t.toasts.linkCopied);
     } catch {
       showToast(url.toString());
     }
@@ -314,13 +399,13 @@ export const App: React.FC = () => {
     const originLabel = routeOrigin
       ? routeOrigin.name
       : userLocation
-        ? '내 위치'
-        : '한림대 정문';
+        ? t.myLocation
+        : t.mainGate;
     return {
       originLabel,
       ...calcWalkInfo(origin, selectedPlace, selectedPlace.elevationNote),
     };
-  }, [selectedPlace, routeOrigin, userLocation]);
+  }, [selectedPlace, routeOrigin, userLocation, t.myLocation, t.mainGate]);
 
   const activeFloorGroup = useMemo(() => {
     if (!selectedPlace) return null;
@@ -344,6 +429,43 @@ export const App: React.FC = () => {
     setMapStyle((cur) => (cur === 'normal' ? 'hybrid' : cur === 'hybrid' ? 'satellite' : 'normal'));
   };
 
+  const selectedPlaceStreetNodes = useMemo(() => {
+    if (!selectedPlace?.buildingId) return [];
+    return streetNodes.filter((n) => n.buildingId === selectedPlace.buildingId);
+  }, [selectedPlace, streetNodes]);
+
+  // Dedicated full-screen Admin Console (/map/admin)
+  if (isAdminRoute) {
+    return (
+      <>
+        <AdminPage
+          places={places}
+          streetNodes={streetNodes}
+          isAdmin={isAdmin}
+          adminName={adminName}
+          onAuthChange={(auth, user, count) => {
+            setIsAdmin(auth);
+            setAdminName(user);
+            setOpenInquiryCount(count);
+          }}
+          onPatchesChanged={() => {
+            refreshPatches();
+          }}
+          onStreetNodesChanged={refreshStreetNodes}
+          onPreviewStreetNode={(id) => setActiveStreetNodeId(id)}
+          onBackToMap={closeAdminPage}
+        />
+        {activeStreetNodeId && (
+          <StreetViewModal
+            nodes={streetNodes}
+            initialNodeId={activeStreetNodeId}
+            onClose={() => setActiveStreetNodeId(null)}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="hv-app">
       {/* Fullscreen Naver Map (with instant fallback & v3 3D mode) */}
@@ -352,12 +474,18 @@ export const App: React.FC = () => {
         places={visiblePlaces}
         selectedPlace={selectedPlace}
         selectedRoom={selectedRoom}
+        activeFloorKey={activeFloorKey}
+        lang={lang}
         routeOrigin={routeOrigin}
         userLocation={userLocation}
+        userLocateTrigger={userLocateTrigger}
+        streetNodes={streetNodes}
+        showStreetPins={showStreetPins}
         mapStyle={mapStyle}
         is3DMode={mapVersion === 'v3'}
         focusTrigger={focusTrigger}
         onSelectPlace={(p) => handleSelectResult(p, null)}
+        onSelectStreetNode={(node) => setActiveStreetNodeId(node.id)}
         onEngineChange={(eng, err) => {
           setMapEngine(eng);
           setMapAuthError(err);
@@ -385,7 +513,7 @@ export const App: React.FC = () => {
             <input
               ref={searchInputRef}
               type="text"
-              placeholder="강의실(1210, A1308)·실습실·건물명·초성(ㄱㅎㄱ) 검색"
+              placeholder={t.searchPlaceholder}
               value={query}
               onFocus={() => setSearchFocused(true)}
               onChange={(e) => {
@@ -417,10 +545,42 @@ export const App: React.FC = () => {
             )}
           </div>
 
+          {/* Language Picker Button & Popover (KO / EN / JP) */}
+          <div className="hv-lang-wrap" ref={langMenuRef}>
+            <button
+              type="button"
+              className={`hv-lang-btn ${showLangMenu ? 'is-open' : ''}`}
+              title={t.languageLabel}
+              aria-expanded={showLangMenu}
+              onClick={() => setShowLangMenu((v) => !v)}
+            >
+              <Globe size={15} />
+              <span>{currentLangOption.short}</span>
+            </button>
+            {showLangMenu && (
+              <div className="hv-lang-menu" role="menu">
+                <div className="hv-lang-menu-head">{t.languageLabel}</div>
+                {LANG_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    role="menuitem"
+                    className={`hv-lang-item ${lang === opt.code ? 'active' : ''}`}
+                    onClick={() => handleSelectLang(opt.code)}
+                  >
+                    <span className="hv-lang-flag">{opt.flag}</span>
+                    <span className="hv-lang-label">{opt.label}</span>
+                    {lang === opt.code && <Check size={14} color="#03c75a" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             className="hv-header-icon-btn is-inquiry"
-            title="강의실·지도 오류 제보 / 문의하기"
+            title={t.inquiryTooltip}
             onClick={() =>
               setInquiryTarget({
                 open: true,
@@ -435,8 +595,8 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`hv-header-icon-btn ${isAdmin ? 'is-admin-on' : ''}`}
-            title="관리자 수신함"
-            onClick={() => setShowAdminModal(true)}
+            title={t.adminTooltip}
+            onClick={openAdminPage}
           >
             <Shield size={16} />
             {openInquiryCount > 0 && <span className="hv-badge-dot">{openInquiryCount}</span>}
@@ -445,7 +605,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="hv-header-icon-btn"
-            title="강의실 번호 보는 법"
+            title={t.guideTooltip}
             onClick={() => setShowGuide(true)}
           >
             <HelpCircle size={17} />
@@ -454,7 +614,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`hv-header-icon-btn ${mapEngine === 'naver' ? 'is-naver-on' : ''}`}
-            title="네이버 지도 API 키 설정"
+            title={t.apiKeyTooltip}
             onClick={() => setShowApiModal(true)}
           >
             <KeyRound size={16} />
@@ -463,7 +623,7 @@ export const App: React.FC = () => {
 
         {/* Map Version Switcher Bar (v1 / v2 / v3 3D) */}
         <div className="hv-version-bar">
-          <div className="hv-version-pills" role="tablist" aria-label="지도 버전 선택">
+          <div className="hv-version-pills" role="tablist" aria-label="Map version selector">
             {MAP_VERSIONS.map((ver) => (
               <button
                 key={ver.id}
@@ -471,7 +631,7 @@ export const App: React.FC = () => {
                 role="tab"
                 aria-selected={mapVersion === ver.id}
                 className={`hv-ver-pill ${mapVersion === ver.id ? 'active' : ''} ${ver.is3D ? 'is-3d' : ''}`}
-                title={ver.description}
+                title={t.versions[ver.id].description}
                 onClick={() => handleSwitchVersion(ver.id)}
               >
                 {ver.is3D ? (
@@ -483,15 +643,18 @@ export const App: React.FC = () => {
               </button>
             ))}
           </div>
-          <span className="hv-version-note" title={currentVersionMeta.description}>
-            {currentVersionMeta.updatedAt} · {places.length}개 지점 · {totalRoomCount.toLocaleString()}호실
-            {roomPatches.length > 0 && mapVersion !== 'v1' ? ` (+패치 ${roomPatches.length})` : ''}
+          <span className="hv-version-note" title={t.versions[currentVersionMeta.id].description}>
+            {t.versions[currentVersionMeta.id].updatedAt} · {t.pointsLabel(places.length)} ·{' '}
+            {t.roomsLabel(totalRoomCount)}
+            {roomPatches.length > 0 && mapVersion !== 'v1'
+              ? ` ${t.patchCountLabel(roomPatches.length)}`
+              : ''}
           </span>
         </div>
 
         {/* Category Filter Chips */}
         <div className="hv-chip-row">
-          {CATEGORIES.map((c) => (
+          {CATEGORY_IDS.map((c) => (
             <button
               key={c.id}
               type="button"
@@ -499,7 +662,7 @@ export const App: React.FC = () => {
               onClick={() => setCategory(c.id)}
             >
               <span>{c.emoji}</span>
-              <span>{c.label}</span>
+              <span>{t.categories[c.id]}</span>
             </button>
           ))}
         </div>
@@ -509,7 +672,7 @@ export const App: React.FC = () => {
           <div className="hv-dropdown" onMouseDown={(e) => e.preventDefault()}>
             {!query.trim() && (
               <div className="hv-quick-section">
-                <div className="hv-drop-label">자주 찾는 강의실·건물 빠른 검색</div>
+                <div className="hv-drop-label">{t.quickSearchLabel}</div>
                 <div className="hv-quick-chips">
                   {['1210', 'A1308', '8433', '23101', 'CLC', '도서관', '학식', '기숙사'].map(
                     (sample) => (
@@ -530,7 +693,7 @@ export const App: React.FC = () => {
                 {recentQueries.length > 0 && (
                   <>
                     <div className="hv-drop-label" style={{ marginTop: 10 }}>
-                      최근 검색
+                      {t.recentSearchLabel}
                     </div>
                     <div className="hv-quick-chips">
                       {recentQueries.map((rq) => (
@@ -555,8 +718,7 @@ export const App: React.FC = () => {
             <div className="hv-drop-list">
               {searchResults.length === 0 ? (
                 <div className="hv-drop-empty">
-                  일치하는 건물이나 강의실이 없습니다. (예: <code>1210</code>, <code>공학관</code>,{' '}
-                  <code>도서관</code>)
+                  {t.noResults}
                   <div style={{ marginTop: 8 }}>
                     <button
                       type="button"
@@ -566,20 +728,21 @@ export const App: React.FC = () => {
                         setInquiryTarget({ open: true, place: null, roomNum: query });
                       }}
                     >
-                      <MessageSquarePlus size={14} /> 없는 강의실 제보하기
+                      <MessageSquarePlus size={14} /> {t.reportMissingRoom}
                     </button>
                   </div>
                 </div>
               ) : (
                 searchResults.slice(0, 14).map((item, idx) => {
                   const meta = CATEGORY_META[item.place.category];
+                  const locPlaceName = getLocalizedPlaceName(item.place, lang);
                   return (
                     <button
                       key={`${item.place.id}-${item.room?.num || 'b'}-${idx}`}
                       type="button"
                       className="hv-drop-item"
                       onClick={() =>
-                        handleSelectResult(item.place, item.room, query || item.place.name)
+                        handleSelectResult(item.place, item.room, query || locPlaceName)
                       }
                     >
                       <span className="hv-drop-badge" style={{ backgroundColor: meta.color }}>
@@ -593,14 +756,18 @@ export const App: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <strong>{item.place.name}</strong>
-                              {item.place.subName && (
+                              <strong>{locPlaceName}</strong>
+                              {lang === 'ko' && item.place.subName && (
                                 <span className="hv-sub"> ({item.place.subName})</span>
                               )}
                             </>
                           )}
                         </div>
-                        <div className="hv-drop-sub">{item.matchReason}</div>
+                        <div className="hv-drop-sub">
+                          {item.room
+                            ? `${locPlaceName} · ${formatFloorLabel(item.room.floorKey, lang)}`
+                            : item.matchReason}
+                        </div>
                       </div>
                       {favorites.includes(item.place.id) && (
                         <Star size={14} fill="#f59e0b" color="#f59e0b" />
@@ -613,7 +780,7 @@ export const App: React.FC = () => {
 
             <div className="hv-drop-footer">
               <button type="button" onClick={() => setSearchFocused(false)}>
-                닫기
+                {t.close}
               </button>
             </div>
           </div>
@@ -625,7 +792,7 @@ export const App: React.FC = () => {
         <button
           type="button"
           className={`hv-ctrl-btn ${locating ? 'is-busy' : ''}`}
-          title="내 위치 찾기 (GPS)"
+          title={t.locateTooltip}
           onClick={handleLocateMe}
         >
           <LocateFixed size={19} />
@@ -633,9 +800,7 @@ export const App: React.FC = () => {
         <button
           type="button"
           className="hv-ctrl-btn"
-          title={`지도 스타일 변경 (현재: ${
-            mapStyle === 'normal' ? '일반' : mapStyle === 'hybrid' ? '하이브리드' : '위성'
-          })`}
+          title={t.mapStyleTooltip}
           onClick={cycleMapStyle}
         >
           <Layers size={19} />
@@ -643,15 +808,35 @@ export const App: React.FC = () => {
         <button
           type="button"
           className={`hv-ctrl-btn ${mapVersion === 'v3' ? 'is-active-3d' : ''}`}
-          title={mapVersion === 'v3' ? '2D 일반 지도로 전환' : 'v3 3D 입체 뷰로 전환'}
+          title={mapVersion === 'v3' ? t.toggle3DTo2D : t.toggle2DTo3D}
           onClick={() => handleSwitchVersion(mapVersion === 'v3' ? 'v2' : 'v3')}
         >
           <Box size={18} />
         </button>
         <button
           type="button"
+          className={`hv-ctrl-btn ${showStreetPins && streetNodes.length > 0 ? 'is-active-cam' : ''}`}
+          title={
+            streetNodes.length > 0
+              ? showStreetPins
+                ? t.streetPinsOn
+                : t.streetPinsOff
+              : t.streetPinsEmpty
+          }
+          onClick={() => {
+            if (streetNodes.length === 0) {
+              showToast(t.toasts.noStreetViewYet);
+              return;
+            }
+            setShowStreetPins((v) => !v);
+          }}
+        >
+          <Camera size={18} />
+        </button>
+        <button
+          type="button"
           className="hv-ctrl-btn"
-          title="한림대 캠퍼스 중심으로"
+          title={t.campusCenterTooltip}
           onClick={() => {
             setRouteOrigin(null);
             const centerTarget =
@@ -674,7 +859,7 @@ export const App: React.FC = () => {
         onClick={() => setShowApiModal(true)}
       >
         <span className="dot" />
-        {mapEngine === 'naver' ? 'NAVER Map v3' : '폴백 지도 · 네이버 키 연결'}
+        {mapEngine === 'naver' ? t.naverEngine : t.fallbackEngine}
       </button>
 
       {/* Route Banner when navigating between two campus spots */}
@@ -683,11 +868,12 @@ export const App: React.FC = () => {
           <div className="hv-route-text">
             <Navigation size={15} />
             <span>
-              <strong>{routeOrigin.name}</strong> → <strong>{selectedPlace.name}</strong> · 약{' '}
-              {walkInfo.walkMeters}m (도보 {walkInfo.minutes}분)
+              <strong>{routeOrigin.name}</strong> →{' '}
+              <strong>{getLocalizedPlaceName(selectedPlace, lang)}</strong> ·{' '}
+              {walkInfo.walkMeters}m ({walkInfo.minutes}min)
             </span>
           </div>
-          <button type="button" onClick={() => setRouteOrigin(null)} title="경로 닫기">
+          <button type="button" onClick={() => setRouteOrigin(null)} title={t.close}>
             <X size={15} />
           </button>
         </div>
@@ -703,23 +889,25 @@ export const App: React.FC = () => {
                 style={{ backgroundColor: CATEGORY_META[selectedPlace.category].color }}
               >
                 {selectedPlace.buildingNo
-                  ? `${selectedPlace.buildingNo}관`
+                  ? lang === 'ko'
+                    ? `${selectedPlace.buildingNo}관`
+                    : `#${selectedPlace.buildingNo}`
                   : CATEGORY_META[selectedPlace.category].emoji}
               </span>
               <div>
                 <h2 className="hv-detail-title">
-                  {selectedPlace.name}
-                  {selectedPlace.subName && (
+                  {getLocalizedPlaceName(selectedPlace, lang)}
+                  {lang === 'ko' && selectedPlace.subName && (
                     <span className="hv-detail-sub"> · {selectedPlace.subName}</span>
                   )}
                 </h2>
                 <div className="hv-detail-badges">
-                  <span className="hv-tag">{CATEGORY_META[selectedPlace.category].label}</span>
+                  <span className="hv-tag">{t.categories[selectedPlace.category]}</span>
                   {selectedPlace.floorCount > 1 && (
-                    <span className="hv-tag">지상 {selectedPlace.floorCount}층</span>
+                    <span className="hv-tag">{t.floorsAboveGround(selectedPlace.floorCount)}</span>
                   )}
                   {selectedPlace.roomPrefix && (
-                    <span className="hv-tag blue">강의실 {selectedPlace.roomPrefix}xxx</span>
+                    <span className="hv-tag blue">{t.roomPrefixTag(selectedPlace.roomPrefix)}</span>
                   )}
                   {selectedPlace.elevationNote && (
                     <span
@@ -727,7 +915,7 @@ export const App: React.FC = () => {
                         selectedPlace.elevationNote === '가파른 오르막' ? 'amber' : 'green'
                       }`}
                     >
-                      {selectedPlace.elevationNote}
+                      {t.elevation[selectedPlace.elevationNote]}
                     </span>
                   )}
                 </div>
@@ -738,7 +926,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="hv-icon-btn"
-                title="이 건물 정보 오류 제보"
+                title={t.inquiryTooltip}
                 onClick={() =>
                   setInquiryTarget({
                     open: true,
@@ -752,7 +940,6 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className="hv-icon-btn"
-                title="즐겨찾기"
                 onClick={() => toggleFavorite(selectedPlace.id)}
               >
                 <Star
@@ -761,18 +948,13 @@ export const App: React.FC = () => {
                   color={favorites.includes(selectedPlace.id) ? '#f59e0b' : '#64748b'}
                 />
               </button>
-              <button
-                type="button"
-                className="hv-icon-btn"
-                title="위치 링크 공유"
-                onClick={handleShare}
-              >
+              <button type="button" className="hv-icon-btn" onClick={handleShare}>
                 <Share2 size={16} />
               </button>
               <button
                 type="button"
                 className="hv-icon-btn"
-                title="닫기"
+                title={t.close}
                 onClick={() => {
                   setSelectedPlaceId(null);
                   setSelectedRoom(null);
@@ -790,12 +972,14 @@ export const App: React.FC = () => {
               <MapPin size={17} />
               <div>
                 <strong>
-                  {selectedRoom.num} ({selectedRoom.floorLabel}) · {selectedRoom.name}
+                  {selectedRoom.num} ({formatFloorLabel(selectedRoom.floorKey, lang)}) ·{' '}
+                  {selectedRoom.name}
                 </strong>
                 <span>
-                  {selectedPlace.name}
-                  {selectedPlace.subName ? `(${selectedPlace.subName})` : ''}{' '}
-                  {selectedRoom.floorLabel}에 위치한 공간입니다.
+                  {t.classroomBannerSub(
+                    getLocalizedPlaceName(selectedPlace, lang),
+                    formatFloorLabel(selectedRoom.floorKey, lang),
+                  )}
                 </span>
               </div>
             </div>
@@ -804,10 +988,7 @@ export const App: React.FC = () => {
           {/* Distance & Walking Time */}
           {walkInfo && (
             <div className="hv-walk-row">
-              <span>
-                <strong>{walkInfo.originLabel}</strong> 기준 약 <strong>{walkInfo.walkMeters}m</strong>{' '}
-                · 도보 약 <strong>{walkInfo.minutes}분</strong>
-              </span>
+              <span>{t.walkFromOrigin(walkInfo.originLabel, walkInfo.walkMeters, walkInfo.minutes)}</span>
             </div>
           )}
 
@@ -823,18 +1004,30 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {/* Interactive 3D Multi-Floor Building View (click/hover floors + auto-pop on classroom search!) */}
+          {selectedPlace.floorGroups.length > 0 && (
+            <Building3DView
+              place={selectedPlace}
+              activeFloorKey={activeFloorGroup?.floorKey || ''}
+              selectedRoom={selectedRoom}
+              lang={lang}
+              onSelectFloor={(fk) => setActiveFloorKey(fk)}
+            />
+          )}
+
           {/* Interactive Floor-by-Floor Classroom Directory (from uhdiro + v2 patches) */}
           {selectedPlace.floorGroups.length > 0 && (
             <div className="hv-floors-box">
               <div className="hv-floors-head">
                 <div className="hv-mini-label">
-                  층별 강의실·실습실 안내 (
-                  {selectedPlace.floorGroups.reduce((sum, g) => sum + g.rooms.length, 0)}개)
+                  {t.floorsDirectory(
+                    selectedPlace.floorGroups.reduce((sum, g) => sum + g.rooms.length, 0),
+                  )}
                 </div>
                 <input
                   type="text"
                   className="hv-room-filter"
-                  placeholder="층 내 검색..."
+                  placeholder={t.filterInFloor}
                   value={roomFilter}
                   onChange={(e) => setRoomFilter(e.target.value)}
                 />
@@ -850,7 +1043,7 @@ export const App: React.FC = () => {
                     }`}
                     onClick={() => setActiveFloorKey(fg.floorKey)}
                   >
-                    {fg.label}
+                    {formatFloorLabel(fg.floorKey, lang)}
                     <span>{fg.rooms.length}</span>
                   </button>
                 ))}
@@ -859,7 +1052,7 @@ export const App: React.FC = () => {
               {activeFloorGroup && (
                 <div className="hv-room-list">
                   {filteredFloorRooms.length === 0 ? (
-                    <div className="hv-room-empty">해당 층에 일치하는 호실이 없습니다.</div>
+                    <div className="hv-room-empty">{t.noRoomsInFloor}</div>
                   ) : (
                     filteredFloorRooms.map((rm, idx) => {
                       const isHit =
@@ -875,22 +1068,22 @@ export const App: React.FC = () => {
                             setSelectedRoom({
                               building: selectedPlace,
                               floorKey: activeFloorGroup.floorKey,
-                              floorLabel: activeFloorGroup.label,
-                              num: rm.num || activeFloorGroup.label,
-                              name: rm.name || `${activeFloorGroup.label} 호실`,
+                              floorLabel: formatFloorLabel(activeFloorGroup.floorKey, lang),
+                              num: rm.num || formatFloorLabel(activeFloorGroup.floorKey, lang),
+                              name: rm.name || formatFloorLabel(activeFloorGroup.floorKey, lang),
                               exact: true,
                             })
                           }
                         >
                           <div className="hv-room-info">
                             {rm.num && <code className="hv-room-num">{rm.num}</code>}
-                            <span className="hv-room-name">{rm.name || '강의실'}</span>
-                            {rm.isPatched && <span className="hv-patched-tag">최신패치</span>}
+                            <span className="hv-room-name">{rm.name || '—'}</span>
+                            {rm.isPatched && <span className="hv-patched-tag">{t.patchedTag}</span>}
                           </div>
                           <button
                             type="button"
                             className="hv-room-report-btn"
-                            title="이 강의실 정보 오류 제보"
+                            title={t.inquiryTooltip}
                             onClick={(e) => {
                               e.stopPropagation();
                               setInquiryTarget({
@@ -900,7 +1093,7 @@ export const App: React.FC = () => {
                               });
                             }}
                           >
-                            오류제보
+                            {t.reportBtn}
                           </button>
                         </div>
                       );
@@ -913,21 +1106,29 @@ export const App: React.FC = () => {
 
           {/* Action Buttons */}
           <div className="hv-detail-actions">
+            {selectedPlaceStreetNodes.length > 0 && (
+              <button
+                type="button"
+                className="hv-btn-street"
+                onClick={() => setActiveStreetNodeId(selectedPlaceStreetNodes[0].id)}
+              >
+                <Camera size={14} /> {t.streetViewBtn(selectedPlaceStreetNodes.length)}
+              </button>
+            )}
             <button
               type="button"
               className="hv-btn-secondary"
               onClick={() => {
+                const locName = getLocalizedPlaceName(selectedPlace, lang);
                 setRouteOrigin({
-                  name: selectedPlace.name,
+                  name: locName,
                   lat: selectedPlace.lat,
                   lng: selectedPlace.lng,
                 });
-                showToast(
-                  `"${selectedPlace.name}"을(를) 출발지로 설정했습니다. 도착 건물을 선택하세요!`,
-                );
+                showToast(t.toasts.routeOriginSet(locName));
               }}
             >
-              <Navigation size={14} /> 여기서 출발
+              <Navigation size={14} /> {t.startHere}
             </button>
 
             <button
@@ -935,24 +1136,24 @@ export const App: React.FC = () => {
               className="hv-btn-secondary"
               onClick={() => {
                 const orig = userLocation
-                  ? { name: '내 위치', lat: userLocation.lat, lng: userLocation.lng }
-                  : MAIN_GATE_COORD;
+                  ? { name: t.myLocation, lat: userLocation.lat, lng: userLocation.lng }
+                  : { ...MAIN_GATE_COORD, name: t.mainGate };
                 setRouteOrigin(orig);
               }}
             >
-              <MapPin size={14} /> {userLocation ? '내 위치서' : '정문서 경로'}
+              <MapPin size={14} /> {userLocation ? t.routeFromMe : t.routeFromGate}
             </button>
 
             <a
               href={buildNaverDirectionsUrl(
                 selectedPlace,
-                routeOrigin || (userLocation ? { name: '내 위치', ...userLocation } : undefined),
+                routeOrigin || (userLocation ? { name: t.myLocation, ...userLocation } : undefined),
               )}
               target="_blank"
               rel="noreferrer"
               className="hv-btn-naver"
             >
-              <ExternalLink size={14} /> 네이버 길찾기
+              <ExternalLink size={14} /> {t.naverDirections}
             </a>
           </div>
         </section>
@@ -977,7 +1178,7 @@ export const App: React.FC = () => {
           onSave={(k) => {
             localStorage.setItem(STORAGE_NCP_KEY, k);
             setNaverClientId(k);
-            showToast(k ? '네이버 지도 API 키를 적용했습니다.' : '폴백 지도로 전환했습니다.');
+            showToast(k ? t.toasts.naverKeySaved : t.toasts.fallbackSwitched);
           }}
           onClose={() => setShowApiModal(false)}
         />
@@ -991,7 +1192,7 @@ export const App: React.FC = () => {
           mapVersion={mapVersion}
           onClose={() => setInquiryTarget({ open: false, place: null })}
           onSubmitted={() => {
-            showToast('오류 제보가 관리자 수신함에 접수되었습니다!');
+            showToast(t.toasts.inquirySubmitted);
             if (isAdmin) {
               setOpenInquiryCount((n) => n + 1);
             }
@@ -999,21 +1200,19 @@ export const App: React.FC = () => {
         />
       )}
 
-      {showAdminModal && (
-        <AdminInboxModal
-          places={places}
-          isAdmin={isAdmin}
-          adminName={adminName}
-          onAuthChange={(auth, user, count) => {
-            setIsAdmin(auth);
-            setAdminName(user);
-            setOpenInquiryCount(count);
+      {activeStreetNodeId && (
+        <StreetViewModal
+          nodes={streetNodes}
+          initialNodeId={activeStreetNodeId}
+          onClose={() => setActiveStreetNodeId(null)}
+          onFocusOnMap={(node) => {
+            if (node.buildingId) {
+              setSelectedPlaceId(`b-${node.buildingId}`);
+              setFocusTrigger((n) => n + 1);
+            } else {
+              showToast(`"${node.title}" 위치: ${node.lat.toFixed(5)}, ${node.lng.toFixed(5)}`);
+            }
           }}
-          onPatchesChanged={() => {
-            refreshPatches();
-            showToast('실시간 강의실 패치가 v2 지도에 반영되었습니다.');
-          }}
-          onClose={() => setShowAdminModal(false)}
         />
       )}
 

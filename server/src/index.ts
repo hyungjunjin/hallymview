@@ -1,5 +1,7 @@
 import express, { NextFunction, Request, Response } from 'express';
 import cors from 'cors';
+import multer from 'multer';
+import exifr from 'exifr';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,11 +15,14 @@ app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT || 8081);
 
 const DATA_DIR = process.env.DATA_DIR || path.resolve(__dirname, '../data');
+const STREETVIEW_DIR = path.join(DATA_DIR, 'streetview');
 const STORE_FILE = path.join(DATA_DIR, 'hallymview-store.json');
 const COOKIE_NAME = 'hv_admin_session';
 const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 export type InquiryStatus = 'open' | 'in_progress' | 'resolved' | 'dismissed';
+export type StreetPhotoMode = 'standard' | 'panorama360';
+export type StreetLinkDirection = 'forward' | 'backward' | 'left' | 'right' | 'up' | 'down';
 
 interface InquiryRecord {
   id: string;
@@ -38,21 +43,48 @@ interface InquiryRecord {
 interface RoomPatchRecord {
   id: string;
   buildingId: number;
-  floorKey: string; // e.g., "1f", "2f", "b1"
+  floorKey: string;
   num: string;
   name: string;
+  createdAt: string;
+}
+
+interface StreetViewLink {
+  targetId: string;
+  direction: StreetLinkDirection;
+  label?: string;
+}
+
+interface StreetViewNode {
+  id: string;
+  title: string;
+  description?: string;
+  buildingId?: number;
+  floorLabel?: string;
+  lat: number;
+  lng: number;
+  heading?: number;
+  mode: StreetPhotoMode;
+  imageUrl: string;
+  filename: string;
+  originalName: string;
+  exifDetected: boolean;
+  takenAt?: string;
+  links: StreetViewLink[];
   createdAt: string;
 }
 
 interface StoreShape {
   inquiries: InquiryRecord[];
   roomPatches: RoomPatchRecord[];
+  streetNodes: StreetViewNode[];
 }
 
 function ensureStore(): StoreShape {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(STREETVIEW_DIR, { recursive: true });
   if (!fs.existsSync(STORE_FILE)) {
-    const initial: StoreShape = { inquiries: [], roomPatches: [] };
+    const initial: StoreShape = { inquiries: [], roomPatches: [], streetNodes: [] };
     fs.writeFileSync(STORE_FILE, JSON.stringify(initial, null, 2), 'utf8');
     return initial;
   }
@@ -61,9 +93,10 @@ function ensureStore(): StoreShape {
     return {
       inquiries: Array.isArray(parsed.inquiries) ? parsed.inquiries : [],
       roomPatches: Array.isArray(parsed.roomPatches) ? parsed.roomPatches : [],
+      streetNodes: Array.isArray(parsed.streetNodes) ? parsed.streetNodes : [],
     };
   } catch {
-    return { inquiries: [], roomPatches: [] };
+    return { inquiries: [], roomPatches: [], streetNodes: [] };
   }
 }
 
@@ -75,6 +108,33 @@ function saveStore(): void {
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
   fs.renameSync(tmp, STORE_FILE);
 }
+
+// ==================== Multer Upload Config ====================
+const ALLOWED_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif']);
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(STREETVIEW_DIR, { recursive: true });
+    cb(null, STREETVIEW_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const rawExt = path.extname(file.originalname || '').toLowerCase();
+    const ext = ALLOWED_EXT.has(rawExt) ? rawExt : '.jpg';
+    cb(null, `${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 25 * 1024 * 1024 }, // 25MB per photo
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('이미지 파일(JPG, PNG, WebP 등)만 업로드할 수 있습니다.'));
+    }
+  },
+});
 
 // ==================== Admin Auth Helpers ====================
 function getAdminConfig() {
@@ -157,23 +217,55 @@ function isHttps(req: Request): boolean {
   return false;
 }
 
-// Simple spam rate-limit for public inquiry submission (max 10 per 15 min per IP)
+function decodeOriginalFilename(name: string): string {
+  try {
+    // Multer encodes non-ASCII filenames as latin1
+    const decoded = Buffer.from(name, 'latin1').toString('utf8');
+    if (decoded && !decoded.includes('\ufffd')) return decoded;
+  } catch {
+    // ignore
+  }
+  return name;
+}
+
 const inquiryHits = new Map<string, number[]>();
 
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '5mb' }));
 
-// Health check
+// ==================== Public APIs ====================
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'hallymview', inquiries: store.inquiries.length });
+  res.json({
+    status: 'ok',
+    service: 'hallymview',
+    inquiries: store.inquiries.length,
+    streetNodes: store.streetNodes.length,
+  });
 });
 
-// Public: live v2 room patches published by admin
 app.get('/api/patches', (_req, res) => {
   res.json({ roomPatches: store.roomPatches });
 });
 
-// Public: submit inquiry / report wrong classroom or building info
+app.get('/api/streetview', (_req, res) => {
+  res.json({ nodes: store.streetNodes });
+});
+
+app.get('/api/streetview/images/:filename', (req: Request, res: Response) => {
+  const safeName = path.basename(String(req.params.filename || ''));
+  if (!safeName || safeName.includes('..')) {
+    res.status(400).end();
+    return;
+  }
+  const fullPath = path.join(STREETVIEW_DIR, safeName);
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).json({ error: '이미지를 찾을 수 없습니다.' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(fullPath);
+});
+
 app.post('/api/inquiries', (req: Request, res: Response) => {
   const ip = getClientIp(req);
   const now = Date.now();
@@ -305,7 +397,6 @@ app.delete('/api/admin/inquiries/:id', requireAdmin, (req: Request, res: Respons
   res.json({ deleted: true });
 });
 
-// Admin can add a live classroom update directly into v2 map!
 app.post('/api/admin/patches', requireAdmin, (req: Request, res: Response) => {
   const buildingId = Number(req.body?.buildingId);
   const floorKey = String(req.body?.floorKey || '1f').trim().toLowerCase();
@@ -332,6 +423,194 @@ app.post('/api/admin/patches', requireAdmin, (req: Request, res: Response) => {
 
 app.delete('/api/admin/patches/:id', requireAdmin, (req: Request, res: Response) => {
   store.roomPatches = store.roomPatches.filter((p) => p.id !== req.params.id);
+  saveStore();
+  res.json({ deleted: true });
+});
+
+// ==================== Admin Street View Management Routes ====================
+app.post('/api/admin/streetview/upload', requireAdmin, upload.single('file'), async (req: Request, res: Response) => {
+  try {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: '이미지 파일이 없습니다.' });
+      return;
+    }
+
+    const originalName = decodeOriginalFilename(String(req.body?.filename || file.originalname || 'photo.jpg'));
+    let lat = Number(req.body?.lat);
+    let lng = Number(req.body?.lng);
+    let heading: number | undefined = undefined;
+    let takenAt: string | undefined = undefined;
+    let exifDetected = false;
+
+    try {
+      const exif = (await exifr.parse(file.path, { gps: true, tiff: true, exif: true })) as
+        | {
+            latitude?: number;
+            longitude?: number;
+            GPSImgDirection?: number;
+            DateTimeOriginal?: Date | string;
+          }
+        | undefined;
+      if (exif) {
+        if (typeof exif.latitude === 'number' && typeof exif.longitude === 'number' && !Number.isNaN(exif.latitude)) {
+          lat = exif.latitude;
+          lng = exif.longitude;
+          exifDetected = true;
+        }
+        if (typeof exif.GPSImgDirection === 'number' && !Number.isNaN(exif.GPSImgDirection)) {
+          heading = Math.round(exif.GPSImgDirection);
+        }
+        if (exif.DateTimeOriginal) {
+          const dt = exif.DateTimeOriginal instanceof Date ? exif.DateTimeOriginal : new Date(exif.DateTimeOriginal);
+          if (!Number.isNaN(dt.getTime())) takenAt = dt.toISOString();
+        }
+      }
+    } catch {
+      // EXIF parsing optional
+    }
+
+    // Fallback to Hallym campus center if neither EXIF nor manual lat/lng provided
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+      lat = 37.88612;
+      lng = 127.73835;
+    }
+
+    const baseTitle = path.parse(originalName).name.slice(0, 60);
+    const title = String(req.body?.title || baseTitle || '캠퍼스 지점').trim().slice(0, 80);
+    const description = String(req.body?.description || '').trim().slice(0, 300) || undefined;
+    const rawBid = req.body?.buildingId;
+    const buildingId = rawBid !== undefined && rawBid !== '' && Number.isFinite(Number(rawBid)) ? Number(rawBid) : undefined;
+    const floorLabel = String(req.body?.floorLabel || '실외').trim().slice(0, 20);
+    const mode: StreetPhotoMode = req.body?.mode === 'panorama360' ? 'panorama360' : 'standard';
+
+    const node: StreetViewNode = {
+      id: crypto.randomUUID(),
+      title,
+      description,
+      buildingId,
+      floorLabel,
+      lat: Number(lat.toFixed(6)),
+      lng: Number(lng.toFixed(6)),
+      heading,
+      mode,
+      imageUrl: `/api/streetview/images/${file.filename}`,
+      filename: file.filename,
+      originalName,
+      exifDetected,
+      takenAt,
+      links: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    store.streetNodes.push(node);
+    saveStore();
+
+    res.status(201).json({ node });
+  } catch (err) {
+    console.error('[StreetView Upload Error]', err);
+    res.status(500).json({ error: err instanceof Error ? err.message : '이미지 업로드 실패' });
+  }
+});
+
+app.patch('/api/admin/streetview/:id', requireAdmin, (req: Request, res: Response) => {
+  const target = store.streetNodes.find((n) => n.id === req.params.id);
+  if (!target) {
+    res.status(404).json({ error: '거리뷰 지점을 찾을 수 없습니다.' });
+    return;
+  }
+
+  if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+    target.title = req.body.title.trim().slice(0, 80);
+  }
+  if (typeof req.body?.description === 'string') {
+    target.description = req.body.description.trim().slice(0, 300) || undefined;
+  }
+  if (req.body?.buildingId !== undefined) {
+    const bid = Number(req.body.buildingId);
+    target.buildingId = req.body.buildingId === '' || req.body.buildingId === null || !Number.isFinite(bid) ? undefined : bid;
+  }
+  if (typeof req.body?.floorLabel === 'string') {
+    target.floorLabel = req.body.floorLabel.trim().slice(0, 20) || '실외';
+  }
+  if (req.body?.mode === 'standard' || req.body?.mode === 'panorama360') {
+    target.mode = req.body.mode;
+  }
+  if (typeof req.body?.lat === 'number' && Number.isFinite(req.body.lat)) {
+    target.lat = Number(req.body.lat.toFixed(6));
+  }
+  if (typeof req.body?.lng === 'number' && Number.isFinite(req.body.lng)) {
+    target.lng = Number(req.body.lng.toFixed(6));
+  }
+  if (Array.isArray(req.body?.links)) {
+    const validIds = new Set(store.streetNodes.map((n) => n.id));
+    const validDirs = new Set(['forward', 'backward', 'left', 'right', 'up', 'down']);
+    target.links = req.body.links
+      .filter((l: any) => l && validIds.has(l.targetId) && l.targetId !== target.id && validDirs.has(l.direction))
+      .map((l: any) => ({
+        targetId: String(l.targetId),
+        direction: l.direction as StreetLinkDirection,
+        label: typeof l.label === 'string' && l.label.trim() ? l.label.trim().slice(0, 40) : undefined,
+      }));
+  }
+
+  saveStore();
+  res.json({ node: target });
+});
+
+app.post('/api/admin/streetview/auto-link', requireAdmin, (req: Request, res: Response) => {
+  const nodeIds = Array.isArray(req.body?.nodeIds) ? (req.body.nodeIds as string[]) : [];
+  if (nodeIds.length < 2) {
+    res.status(400).json({ error: '자동 연결할 지점이 2개 이상 필요합니다.' });
+    return;
+  }
+
+  const byId = new Map(store.streetNodes.map((n) => [n.id, n]));
+  const ordered = nodeIds.map((id) => byId.get(id)).filter((n): n is StreetViewNode => Boolean(n));
+  if (ordered.length < 2) {
+    res.status(400).json({ error: '유효한 지점이 2개 이상 필요합니다.' });
+    return;
+  }
+
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const cur = ordered[i];
+    const next = ordered[i + 1];
+
+    if (!cur.links.some((l) => l.targetId === next.id)) {
+      cur.links.push({ targetId: next.id, direction: 'forward', label: next.title });
+    }
+    if (!next.links.some((l) => l.targetId === cur.id)) {
+      next.links.push({ targetId: cur.id, direction: 'backward', label: cur.title });
+    }
+  }
+
+  saveStore();
+  res.json({ linkedCount: ordered.length, nodes: store.streetNodes });
+});
+
+app.delete('/api/admin/streetview/:id', requireAdmin, (req: Request, res: Response) => {
+  const idx = store.streetNodes.findIndex((n) => n.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: '거리뷰 지점을 찾을 수 없습니다.' });
+    return;
+  }
+  const [removed] = store.streetNodes.splice(idx, 1);
+
+  // Remove dangling links from remaining nodes
+  for (const n of store.streetNodes) {
+    n.links = n.links.filter((l) => l.targetId !== removed.id);
+  }
+
+  // Delete image file on disk
+  if (removed.filename) {
+    const fullPath = path.join(STREETVIEW_DIR, path.basename(removed.filename));
+    try {
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    } catch {
+      // ignore
+    }
+  }
+
   saveStore();
   res.json({ deleted: true });
 });

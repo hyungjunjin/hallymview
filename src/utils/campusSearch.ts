@@ -1,3 +1,4 @@
+import { getPlaceExtraAliases } from '../i18n/translations';
 import { CampusPlace, MatchedRoom, PlaceCategory, SearchResultItem } from '../types/campus';
 
 const CHOSUNG = [
@@ -143,6 +144,7 @@ export function searchCampus(
       place.buildingNo ? `${place.buildingNo}관` : '',
       place.buildingNo ? `${place.buildingNo}번` : '',
       ...place.aliases,
+      ...getPlaceExtraAliases(place.id),
       ...(place.facilities || []),
     ];
 
